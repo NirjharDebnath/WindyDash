@@ -2161,7 +2161,7 @@ window.deleteTarget = async function(id) {
 };
 
 // --- Diagnostics NDJSON Streaming Engine ---
-async function consumeStream(url, payload, outputEl, stateEl = null) {
+async function consumeStream(url, payload, outputEl, stateEl = null, signal = null) {
     outputEl.textContent = "Initiating probe stream...\n";
     if (stateEl) stateEl.textContent = "Running…";
     try {
@@ -2171,7 +2171,8 @@ async function consumeStream(url, payload, outputEl, stateEl = null) {
                 "Content-Type": "application/json",
                 "X-Auth-Token": authToken
             },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(payload),
+            signal
         });
 
         if (!res.ok) {
@@ -2212,8 +2213,13 @@ async function consumeStream(url, payload, outputEl, stateEl = null) {
             }
         }
     } catch (e) {
-        outputEl.textContent += `\n[Fatal Error] ${e.message}`;
-        if (stateEl) stateEl.textContent = "Error";
+        if (e.name === "AbortError") {
+            outputEl.textContent += "\n--- Stopped ---\n";
+            if (stateEl) stateEl.textContent = "Stopped";
+        } else {
+            outputEl.textContent += `\n[Fatal Error] ${e.message}`;
+            if (stateEl) stateEl.textContent = "Error";
+        }
     }
 }
 
@@ -2227,11 +2233,26 @@ if ($("btnTrace")) {
 }
 
 // 2. Subnet Discovery Button
+let discoveryAbortController = null;
 if ($("btnDiscovery")) {
     $("btnDiscovery").onclick = () => {
         const subnet = $("discoverySubnet").value;
-        if (!subnet) return alert("Please enter a valid CIDR subnet (e.g. 192.168.1.0/24).");
-        consumeStream("/api/discovery", { subnet }, $("discoveryOutput"), $("discoveryState"));
+        if (!subnet) return alert("Please enter a valid CIDR subnet (e.g. 192.168.0.0/16).");
+        if (discoveryAbortController) discoveryAbortController.abort();
+        discoveryAbortController = new AbortController();
+        $("btnDiscovery").disabled = true;
+        if ($("btnStopDiscovery")) $("btnStopDiscovery").style.display = "";
+        consumeStream("/api/discovery", { subnet }, $("discoveryOutput"), $("discoveryState"), discoveryAbortController.signal)
+            .finally(() => {
+                discoveryAbortController = null;
+                $("btnDiscovery").disabled = false;
+                if ($("btnStopDiscovery")) $("btnStopDiscovery").style.display = "none";
+            });
+    };
+}
+if ($("btnStopDiscovery")) {
+    $("btnStopDiscovery").onclick = () => {
+        if (discoveryAbortController) discoveryAbortController.abort();
     };
 }
 

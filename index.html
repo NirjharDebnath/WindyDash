@@ -532,11 +532,12 @@
         <article class="panel diagnostic-card">
           <div class="diagnostic-header">
             <div class="diagnostic-icon">⌁</div>
-            <div><h3>Subnet Ping Sweep</h3><p>Scan a local IPv4 CIDR block (up to 256 hosts) for responding network devices.</p></div>
+            <div><h3>Subnet Ping Sweep</h3><p>Scan a local IPv4 CIDR block (up to 65536 hosts) for responding network devices.</p></div>
           </div>
           <div class="diag-form">
-            <input type="text" id="discoverySubnet" placeholder="192.168.1.0/24" class="diag-input">
+            <input type="text" id="discoverySubnet" placeholder="192.168.0.0/16" class="diag-input">
             <button id="btnDiscovery" class="action-btn">Scan Subnet</button>
+            <button id="btnStopDiscovery" class="action-btn" style="display: none;">Stop</button>
           </div>
           <div class="diag-result">
             <div class="result-label"><span>Discovery Output</span><span class="result-state" id="discoveryState">Ready</span></div>

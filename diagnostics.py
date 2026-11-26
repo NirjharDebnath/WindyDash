@@ -16,6 +16,11 @@ import re
 import shutil
 import socket
 import time
+import ipaddress
+import itertools
+import json
+from typing import AsyncGenerator
+from icmplib import async_multiping
 import urllib.request
 from typing import AsyncGenerator, Dict, Any, Tuple
 
@@ -134,44 +139,94 @@ async def stream_traceroute(clean_host: str) -> AsyncGenerator[str, None]:
     except Exception as e:
         yield json.dumps({"type": "error", "text": str(e)}) + "\n"
 
+# Ports commonly reachable or actively rejecting (RST) on Windows/Linux hosts
+PROBE_PORTS = (445, 135, 3389, 80, 22)
+
+async def _tcp_probe_host(ip: str, sem: asyncio.Semaphore, timeout: float = 0.2) -> str | None:
+    """Return IP if any probed port connects or actively refuses (TCP RST)."""
+    async with sem:
+        for port in PROBE_PORTS:
+            try:
+                conn = asyncio.open_connection(ip, port)
+                _, writer = await asyncio.wait_for(conn, timeout=timeout)
+                writer.close()
+                await writer.wait_closed()
+                return ip
+            except ConnectionRefusedError:
+                # Host OS responded with TCP RST -> definitely alive
+                return ip
+            except (asyncio.TimeoutError, OSError):
+                # Filtered/dropped or unreachable -> try next port
+                continue
+    return None
+
 async def stream_discovery(subnet: str) -> AsyncGenerator[str, None]:
-    """Scan a subnet (up to /24) concurrently with bounded semaphore."""
+    """Scan a subnet (up to /16) using async ICMP with a TCP probe fallback."""
     try:
         net = ipaddress.ip_network(subnet, strict=False)
-        if net.num_addresses > 256:
-            yield json.dumps({"type": "error", "text": "Subnet too large (max 256 hosts). Please provide a /24 or smaller."}) + "\n"
+        if net.num_addresses > 65536:
+            yield json.dumps({"type": "error", "text": "Subnet too large (max /16)."}) + "\n"
             return
     except Exception as e:
         yield json.dumps({"type": "error", "text": f"Invalid CIDR subnet: {e}"}) + "\n"
         return
 
     yield json.dumps({"type": "line", "text": f"Sweeping {subnet} ({net.num_addresses} hosts)..."}) + "\n"
-    sem = asyncio.Semaphore(20)
-    is_windows = platform.system() == "Windows"
 
-    async def ping_host(ip):
-        async with sem:
-            cmd = ["ping", "-n" if is_windows else "-c", "1", "-W", "1", str(ip)]
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-                )
-                await proc.wait()
-                return str(ip) if proc.returncode == 0 else None
-            except Exception:
-                return None
+    batch_size = 256
+    host_iter = (str(ip) for ip in net.hosts())
+    # Cap concurrent sockets well below OS ulimit (typically 1024)
+    tcp_sem = asyncio.Semaphore(256)
+    scanned = 0
+    total_hosts = max(net.num_addresses - 2, 1) if net.num_addresses > 2 else net.num_addresses
+    tcp_tasks: list[asyncio.Task] = []
 
-    tasks = [asyncio.create_task(ping_host(ip)) for ip in net.hosts()]
     try:
-        for f in asyncio.as_completed(tasks):
-            res = await f
-            if res:
-                yield json.dumps({"type": "host", "ip": res}) + "\n"
+        while batch := list(itertools.islice(host_iter, batch_size)):
+            # Stage 1: Fast ICMP sweep
+            icmp_results = await async_multiping(
+                batch,
+                count=1,
+                timeout=0.3,
+                concurrent_tasks=256,
+                privileged=False,
+            )
+
+            dead_or_filtered = []
+            for host in icmp_results:
+                if host.is_alive:
+                    yield json.dumps({"type": "host", "ip": host.address, "method": "icmp"}) + "\n"
+                else:
+                    dead_or_filtered.append(host.address)
+
+            # Stage 2: TCP probe fallback only for hosts that didn't reply to ICMP
+            if dead_or_filtered:
+                tcp_tasks = [
+                    asyncio.create_task(_tcp_probe_host(ip, tcp_sem))
+                    for ip in dead_or_filtered
+                ]
+                for future in asyncio.as_completed(tcp_tasks):
+                    alive_ip = await future
+                    if alive_ip:
+                        yield json.dumps({"type": "host", "ip": alive_ip, "method": "tcp"}) + "\n"
+
+            scanned += len(batch)
+            if total_hosts > batch_size and (scanned % (batch_size * 4) == 0 or scanned >= total_hosts):
+                yield json.dumps({"type": "line", "text": f"Progress: {min(scanned, total_hosts)}/{total_hosts} hosts checked..."}) + "\n"
+
         yield json.dumps({"type": "done"}) + "\n"
+
+    except PermissionError:
+        yield json.dumps({"type": "error", "text": "ICMP socket permission denied. Check net.ipv4.ping_group_range."}) + "\n"
     except asyncio.CancelledError:
-        for t in tasks:
-            t.cancel()
+        for t in tcp_tasks:
+            if not t.done():
+                t.cancel()
+        if tcp_tasks:
+            await asyncio.gather(*tcp_tasks, return_exceptions=True)
         raise
+    except Exception as e:
+        yield json.dumps({"type": "error", "text": str(e)}) + "\n"
 
 async def stream_dns_lookup(domain: str) -> AsyncGenerator[str, None]:
     """Live DNS record resolver without external dependencies."""
