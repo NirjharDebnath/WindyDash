@@ -32,7 +32,7 @@ TARGETS_FILE = BASE_DIR / "targets.json"
 # Server configuration with safe defaults
 POLL_SECONDS = float(os.getenv("SYSMON_INTERVAL", "1.0"))
 HOST = os.getenv("SYSMON_HOST", "127.0.0.1")
-PORT = int(os.getenv("SYSMON_PORT", "4040"))
+PORT = int(os.getenv("SYSMON_PORT", "4242"))
 AUTH_TOKEN = os.getenv("DASH_PASSWORD", "")
 
 # Rate limiting settings (Anti-DDoS)
