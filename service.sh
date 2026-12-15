@@ -35,14 +35,113 @@ detect_python() {
         echo "${SCRIPT_DIR}/.venv/bin/python"
     elif [ -f "${SCRIPT_DIR}/venv/bin/python" ]; then
         echo "${SCRIPT_DIR}/venv/bin/python"
-    elif [ -f "/home/nirjhar/Python Codes/Einstein/einsteinenv/bin/python" ]; then
-        echo "/home/nirjhar/Python Codes/Einstein/einsteinenv/bin/python"
     else
-        which python3
+        command -v python3
     fi
 }
 
 PYTHON_BIN="$(detect_python)"
+
+# --- 1b. Ensure Dependencies (Server VM Friendly) ---
+ensure_dependencies() {
+    if "${PYTHON_BIN}" -c "import fastapi, uvicorn, psutil, icmplib" > /dev/null 2>&1; then
+        return 0
+    fi
+
+    echo -e "${C_AMBER}⚠ Required Python packages (fastapi, uvicorn, psutil, icmplib) not found for ${PYTHON_BIN}.${C_RESET}"
+    local create_venv="y"
+    if [ -t 0 ] && [ "${AUTO_YES:-0}" -eq 0 ]; then
+        read -r -p "Create local .venv and install requirements.txt? [Y/n]: " create_venv
+        create_venv="${create_venv:-y}"
+    fi
+
+    if [[ "${create_venv}" =~ ^[Yy]$ ]]; then
+        echo -e "${C_CYAN}➤ Creating virtual environment at ${SCRIPT_DIR}/.venv...${C_RESET}"
+        python3 -m venv "${SCRIPT_DIR}/.venv"
+        PYTHON_BIN="${SCRIPT_DIR}/.venv/bin/python"
+        echo -e "${C_CYAN}➤ Installing dependencies from requirements.txt...${C_RESET}"
+        "${PYTHON_BIN}" -m pip install --upgrade pip > /dev/null
+        "${PYTHON_BIN}" -m pip install -r "${SCRIPT_DIR}/requirements.txt"
+        echo -e "${C_GREEN}✔ Virtual environment ready: ${PYTHON_BIN}${C_RESET}"
+    else
+        echo -e "${C_RED}✖ Missing required Python dependencies. Aborting.${C_RESET}"
+        exit 1
+    fi
+}
+
+# --- 1c. Interactive Environment & VM Configuration ---
+get_env_val() {
+    local key="$1"
+    local default_val="$2"
+    if [ -f "${SCRIPT_DIR}/.env" ]; then
+        local val
+        val=$(grep -E "^${key}=" "${SCRIPT_DIR}/.env" | tail -n 1 | cut -d'=' -f2- | tr -d ' "' || true)
+        if [ -n "${val}" ]; then
+            echo "${val}"
+            return
+        fi
+    fi
+    echo "${default_val}"
+}
+
+set_env_val() {
+    local key="$1"
+    local val="$2"
+    local env_file="${SCRIPT_DIR}/.env"
+    if [ -f "${env_file}" ] && grep -qE "^#?\s*${key}=" "${env_file}"; then
+        sed -i "s|^#*\s*${key}=.*|${key}=${val}|" "${env_file}"
+    else
+        echo "${key}=${val}" >> "${env_file}"
+    fi
+}
+
+configure_env() {
+    local cur_host cur_port cur_interval cur_rate_limit cur_rate_window cur_user
+    cur_host="$(get_env_val "SYSMON_HOST" "127.0.0.1")"
+    cur_port="$(get_env_val "SYSMON_PORT" "4242")"
+    cur_interval="$(get_env_val "SYSMON_INTERVAL" "1.0")"
+    cur_rate_limit="$(get_env_val "RATE_LIMIT" "25")"
+    cur_rate_window="$(get_env_val "RATE_WINDOW" "5.0")"
+    cur_user="${WINDYDASH_USER:-root}"
+
+    if [ ! -f "${SCRIPT_DIR}/.env" ] && [ -f "${SCRIPT_DIR}/.env.example" ]; then
+        cp "${SCRIPT_DIR}/.env.example" "${SCRIPT_DIR}/.env"
+    elif [ ! -f "${SCRIPT_DIR}/.env" ]; then
+        touch "${SCRIPT_DIR}/.env"
+    fi
+
+    if [ -t 0 ] && [ "${AUTO_YES:-0}" -eq 0 ]; then
+        echo -e "${C_CYAN}➤ Deployment & Server Configuration (press Enter to keep default):${C_RESET}"
+        echo -e "${C_DIM}  Tip: Use 0.0.0.0 for remote access on a server/VM, or 127.0.0.1 for local/tunnel only.${C_RESET}"
+
+        read -r -p "  Bind Host IP [${cur_host}]: " in_host
+        cur_host="${in_host:-$cur_host}"
+
+        read -r -p "  Listen Port [${cur_port}]: " in_port
+        cur_port="${in_port:-$cur_port}"
+
+        read -r -p "  Telemetry Poll Rate in seconds [${cur_interval}]: " in_interval
+        cur_interval="${in_interval:-$cur_interval}"
+
+        read -r -p "  Rate Limit (max requests per window) [${cur_rate_limit}]: " in_rate_limit
+        cur_rate_limit="${in_rate_limit:-$cur_rate_limit}"
+
+        read -r -p "  Rate Limit Window in seconds [${cur_rate_window}]: " in_rate_window
+        cur_rate_window="${in_rate_window:-$cur_rate_window}"
+
+        read -r -p "  Systemd Service User (root recommended for full hardware/ICMP) [${cur_user}]: " in_user
+        cur_user="${in_user:-$cur_user}"
+    fi
+
+    WINDYDASH_USER="${cur_user}"
+    set_env_val "SYSMON_HOST" "${cur_host}"
+    set_env_val "SYSMON_PORT" "${cur_port}"
+    set_env_val "SYSMON_INTERVAL" "${cur_interval}"
+    set_env_val "RATE_LIMIT" "${cur_rate_limit}"
+    set_env_val "RATE_WINDOW" "${cur_rate_window}"
+
+    echo -e "${C_GREEN}✔ Configuration saved to ${SCRIPT_DIR}/.env (${cur_host}:${cur_port}, poll=${cur_interval}s, user=${WINDYDASH_USER})${C_RESET}"
+}
 
 # --- 2. Syntax & Integrity Pre-Check ---
 verify_syntax() {
@@ -92,6 +191,8 @@ EOF
 
 # --- 4. Install / Replace Systemd Service ---
 install_service() {
+    ensure_dependencies
+    configure_env
     verify_syntax
     generate_service_unit
 
@@ -159,19 +260,23 @@ reload_service() {
 
 # --- 6. Show Status & Access URL ---
 show_status() {
-    PORT="4040"
-    if [ -f "${SCRIPT_DIR}/.env" ]; then
-        ENV_PORT=$(grep -E "^SYSMON_PORT=" "${SCRIPT_DIR}/.env" | cut -d'=' -f2 | tr -d ' "' || true)
-        if [ -n "${ENV_PORT}" ]; then
-            PORT="${ENV_PORT}"
-        fi
+    local PORT HOST DISPLAY_HOST
+    PORT="$(get_env_val "SYSMON_PORT" "4242")"
+    HOST="$(get_env_val "SYSMON_HOST" "127.0.0.1")"
+    DISPLAY_HOST="${HOST}"
+    if [ "${HOST}" = "0.0.0.0" ]; then
+        DISPLAY_HOST="$(hostname -I 2>/dev/null | awk '{print $1}')"
+        DISPLAY_HOST="${DISPLAY_HOST:-<server-ip>}"
     fi
 
     echo ""
     echo -e "${C_AMBER}${C_BOLD}SERVICE STATUS:${C_RESET}"
     systemctl status "${SERVICE_NAME}" --no-pager -l || true
     echo ""
-    echo -e "${C_GREEN}${C_BOLD}WindyDash is live at: ${C_CYAN}http://127.0.0.1:${PORT}${C_RESET}"
+    echo -e "${C_GREEN}${C_BOLD}WindyDash is live at: ${C_CYAN}http://${DISPLAY_HOST}:${PORT}${C_RESET}"
+    if [ "${HOST}" = "0.0.0.0" ]; then
+        echo -e "${C_DIM}Note: Ensure TCP port ${PORT} is open in your VM firewall/security group if accessing remotely.${C_RESET}"
+    fi
     echo ""
 }
 
@@ -196,10 +301,19 @@ stop_service() {
 print_banner
 
 ACTION="${1:-}"
+AUTO_YES=0
+for arg in "$@"; do
+    if [ "${arg}" = "--yes" ] || [ "${arg}" = "-y" ]; then
+        AUTO_YES=1
+    fi
+done
 
 case "${ACTION}" in
     install|setup)
         install_service
+        ;;
+    configure|config)
+        configure_env
         ;;
     reload|restart|update|refresh)
         reload_service
@@ -214,14 +328,18 @@ case "${ACTION}" in
         stop_service
         ;;
     help|--help|-h)
-        echo "Usage: ./service.sh [COMMAND]"
+        echo "Usage: ./service.sh [COMMAND] [--yes|-y]"
         echo ""
         echo "Commands:"
-        echo "  install / setup       Install or replace windydash.service and enable it"
+        echo "  install / setup       Configure .env, install dependencies if needed, and enable windydash.service"
+        echo "  configure / config    Interactively update .env (host, port, poll rate, rate limit, user)"
         echo "  reload / update       Verify Python syntax, reload systemd, and refresh the daemon"
         echo "  status                Display current systemd status and dashboard URL"
         echo "  logs                  Follow real-time journal logs"
         echo "  stop                  Stop the running service"
+        echo ""
+        echo "Options:"
+        echo "  --yes, -y             Non-interactive mode (accept defaults / existing .env)"
         echo ""
         echo "Tip: Run './service.sh update' whenever you modify Python files or HTML/JS/CSS."
         ;;

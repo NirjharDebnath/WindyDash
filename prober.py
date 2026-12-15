@@ -5,8 +5,10 @@ Caches targets in memory from SQLite for zero disk I/O during monitoring loops.
 Includes standard library fallbacks if httpx is not installed.
 """
 import asyncio
+import os
 import platform
 import re
+import ssl
 import time
 import urllib.request
 from typing import Dict, Any, List, Optional, Tuple
@@ -17,10 +19,17 @@ try:
 except ImportError:
     httpx = None
 
+try:
+    from icmplib import async_ping, SocketPermissionError
+except ImportError:
+    async_ping = None
+    SocketPermissionError = PermissionError
+
 class NetworkMonitor:
     def __init__(self):
+        self.verify_ssl = os.getenv("SYSMON_VERIFY_SSL", "true").lower() in ("1", "true", "yes")
         # Persistent async HTTP client with connection pooling
-        self.http_client = httpx.AsyncClient(verify=False, timeout=4.0, follow_redirects=True) if httpx else None
+        self.http_client = httpx.AsyncClient(verify=self.verify_ssl, timeout=4.0, follow_redirects=True) if httpx else None
         self._cached_targets: List[Dict[str, Any]] = database.get_targets()
 
     async def close(self):
@@ -43,7 +52,18 @@ class NetworkMonitor:
         return self._cached_targets
 
     async def check_ping(self, host: str) -> Tuple[bool, Optional[float], str]:
-        """Async non-blocking ICMP ping probe."""
+        """Async non-blocking ICMP ping probe (in-process via icmplib, subprocess fallback)."""
+        if async_ping is not None:
+            try:
+                res = await async_ping(host, count=1, timeout=2.0, privileged=False)
+                if res.is_alive:
+                    return (True, float(res.avg_rtt), "OK")
+                return (False, None, "Unreachable")
+            except (PermissionError, SocketPermissionError):
+                pass
+            except Exception as e:
+                return (False, None, str(e))
+
         start = time.monotonic()
         is_windows = platform.system() == "Windows"
         cmd = ["ping", "-n" if is_windows else "-c", "1", "-W", "2", host]
@@ -75,7 +95,8 @@ class NetworkMonitor:
         """Synchronous HTTP probe using urllib as fallback."""
         start = time.monotonic()
         req = urllib.request.Request(url, headers={"User-Agent": "WindyDash"})
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        ctx = None if self.verify_ssl else ssl._create_unverified_context()
+        with urllib.request.urlopen(req, timeout=4.0, context=ctx) as resp:
             status = resp.getcode()
             latency = (time.monotonic() - start) * 1000.0
             return (status < 400, latency, f"HTTP {status}")

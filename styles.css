@@ -2474,3 +2474,53 @@ footer {
   }
 }
 
+
+/* ==============================================================================
+   DIAGNOSTICS ANIMATIONS
+   ============================================================================== */
+@keyframes diagPulseBorder {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25), 0 8px 24px rgba(0, 0, 0, 0.25); }
+  50%      { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.75), 0 0 22px rgba(245, 158, 11, 0.22); }
+}
+
+@keyframes diagScanSweep {
+  0%   { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+@keyframes diagIconPulse {
+  0%, 100% { transform: scale(1); }
+  50%      { transform: scale(1.1); }
+}
+
+.diagnostic-card {
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.2s ease;
+}
+
+.diagnostic-card.diag-running {
+  border-color: rgba(245, 158, 11, 0.6);
+  animation: diagPulseBorder 1.8s ease-in-out infinite;
+}
+
+.diagnostic-card.diag-running .diagnostic-icon {
+  animation: diagIconPulse 1.2s ease-in-out infinite;
+}
+
+.diagnostic-card.diag-running .diagnostic-output {
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.08) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: diagScanSweep 2.2s linear infinite;
+}
+
+.diagnostic-card.diag-done {
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.diagnostic-card.diag-error {
+  border-color: rgba(239, 68, 68, 0.65);
+}

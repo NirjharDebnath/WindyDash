@@ -344,8 +344,8 @@ async def run_dns(payload: dict):
 @app.post("/api/portcheck", dependencies=secure_api)
 async def run_portcheck(payload: dict):
     host = payload.get("host", "").strip()
-    port = int(payload.get("port", 80))
-    return StreamingResponse(stream_port_check(host, port), media_type="application/x-ndjson")
+    port_spec = payload.get("ports") or payload.get("port") or "common"
+    return StreamingResponse(stream_port_check(host, str(port_spec)), media_type="application/x-ndjson")
 
 @app.post("/api/speedtest", dependencies=secure_api)
 async def run_speedtest():

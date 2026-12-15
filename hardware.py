@@ -595,7 +595,16 @@ class HardwareMonitor:
         }
 
     def _detect_gpu(self) -> Optional[str]:
-        """Detect presence of dedicated GPU (NVIDIA)."""
+        """Detect presence of dedicated GPU (NVIDIA) via NVML first, then nvidia-smi."""
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            if pynvml.nvmlDeviceGetCount() > 0:
+                self._nvml = pynvml
+                return "nvidia"
+        except Exception:
+            self._nvml = None
+
         try:
             subprocess.run(["nvidia-smi"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             return "nvidia"
@@ -603,9 +612,79 @@ class HardwareMonitor:
             return None
 
     def _sample_gpu(self) -> List[Dict[str, Any]]:
-        """Fetch NVIDIA GPU metrics via nvidia-smi."""
+        """Fetch NVIDIA GPU metrics in-process via NVML when available, else nvidia-smi."""
         if not self.gpu_type:
             return []
+
+        nvml = getattr(self, "_nvml", None)
+        if nvml is not None:
+            try:
+                count = nvml.nvmlDeviceGetCount()
+                driver = nvml.nvmlSystemGetDriverVersion()
+                if isinstance(driver, bytes):
+                    driver = driver.decode(errors="ignore")
+                result = []
+                for i in range(count):
+                    h = nvml.nvmlDeviceGetHandleByIndex(i)
+                    name = nvml.nvmlDeviceGetName(h)
+                    if isinstance(name, bytes):
+                        name = name.decode(errors="ignore")
+                    try:
+                        vbios = nvml.nvmlDeviceGetVbiosVersion(h)
+                        if isinstance(vbios, bytes):
+                            vbios = vbios.decode(errors="ignore")
+                    except Exception:
+                        vbios = "—"
+                    pci = nvml.nvmlDeviceGetPciInfo(h)
+                    bus_id = pci.busId.decode(errors="ignore") if isinstance(pci.busId, bytes) else str(pci.busId)
+                    util = nvml.nvmlDeviceGetUtilizationRates(h)
+                    mem = nvml.nvmlDeviceGetMemoryInfo(h)
+                    try:
+                        enc_util, _ = nvml.nvmlDeviceGetEncoderUtilization(h)
+                    except Exception:
+                        enc_util = 0
+                    try:
+                        dec_util, _ = nvml.nvmlDeviceGetDecoderUtilization(h)
+                    except Exception:
+                        dec_util = 0
+                    try:
+                        temp = float(nvml.nvmlDeviceGetTemperature(h, nvml.NVML_TEMPERATURE_GPU))
+                    except Exception:
+                        temp = 0.0
+                    try:
+                        power = nvml.nvmlDeviceGetPowerUsage(h) / 1000.0
+                    except Exception:
+                        power = 0.0
+                    try:
+                        clk_core = float(nvml.nvmlDeviceGetClockInfo(h, nvml.NVML_CLOCK_GRAPHICS))
+                    except Exception:
+                        clk_core = 0.0
+                    try:
+                        clk_mem = float(nvml.nvmlDeviceGetClockInfo(h, nvml.NVML_CLOCK_MEM))
+                    except Exception:
+                        clk_mem = 0.0
+
+                    result.append({
+                        "name": name,
+                        "driver_version": driver,
+                        "vbios": vbios,
+                        "pci_bus": bus_id,
+                        "utilization_percent": float(util.gpu),
+                        "memory_utilization": float(util.memory),
+                        "encoder_utilization": float(enc_util),
+                        "decoder_utilization": float(dec_util),
+                        "memory_total_mb": round(mem.total / (1024 ** 2), 1),
+                        "memory_used_mb": round(mem.used / (1024 ** 2), 1),
+                        "memory_free_mb": round(mem.free / (1024 ** 2), 1),
+                        "temperature_c": temp,
+                        "power_watts": round(power, 1),
+                        "clock_core_mhz": clk_core,
+                        "clock_mem_mhz": clk_mem,
+                    })
+                return result
+            except Exception:
+                pass
+
         try:
             q = (
                 "name,driver_version,vbios_version,pci.bus_id,"
@@ -1022,29 +1101,37 @@ class HardwareMonitor:
             "session_tx_bytes": session_tx
         }
 
-    def _sample_processes(self) -> List[Dict[str, Any]]:
+    def _sample_processes(self, show_all: bool = False) -> List[Dict[str, Any]]:
         """
         Sample top processes ordered by CPU usage.
         Executes on a 3-4s decoupled interval to save up to 80% CPU.
         """
         now = time.monotonic()
-        if now - self.last_proc_sample < 3.5 and self.cached_proc:
+        if (
+            now - self.last_proc_sample < 3.5
+            and self.cached_proc
+            and show_all == getattr(self, "cached_proc_all", False)
+        ):
             return self.cached_proc
 
         self.last_proc_sample = now
+        self.cached_proc_all = show_all
+        cpu_count = psutil.cpu_count(logical=True) or 1
         proc = []
         # Query only the necessary fields
-        for p in psutil.process_iter(["pid", "name", "username", "cpu_percent", "memory_percent", "status", "num_threads"]):
+        for p in psutil.process_iter(["pid", "name", "username", "cpu_percent", "memory_info", "status", "num_threads"]):
             try:
                 info = p.info
-                info["cpu_percent"] = info.get("cpu_percent") or 0.0
-                info["memory_percent"] = info.get("memory_percent") or 0.0
+                info["cpu_percent"] = (info.get("cpu_percent") or 0.0) / cpu_count
+                mem_info = info.pop("memory_info", None)
+                info["memory_bytes"] = mem_info.rss if mem_info else 0
                 proc.append(info)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
 
-        # Sort and take top 50 processes
-        self.cached_proc = sorted(proc, key=lambda x: x["cpu_percent"], reverse=True)[:50]
+        # Sort and take top 50 processes unless show_all is requested
+        sorted_proc = sorted(proc, key=lambda x: x["cpu_percent"], reverse=True)
+        self.cached_proc = sorted_proc if show_all else sorted_proc[:50]
         return self.cached_proc
 
     def _get_system_threads_count(self) -> int:
@@ -1063,17 +1150,26 @@ class HardwareMonitor:
         return sum((x.get("num_threads") or 0) for x in self.cached_proc)
 
     def meminfo(self) -> Dict[str, int]:
-        """Fast memory parsing of /proc/meminfo."""
+        """Fast memory parsing of /proc/meminfo with psutil fallback for non-Linux."""
         out = {}
         try:
-            content = read_text(Path("/proc/meminfo"))
-            for line in content.splitlines():
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    # Extract first integer without regex overhead
-                    num = v.strip().split(" ", 1)[0]
-                    if num.isdigit():
-                        out[k] = int(num) * 1024
+            meminfo_path = Path("/proc/meminfo")
+            if meminfo_path.exists():
+                content = read_text(meminfo_path)
+                for line in content.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        # Extract first integer without regex overhead
+                        num = v.strip().split(" ", 1)[0]
+                        if num.isdigit():
+                            out[k] = int(num) * 1024
+                return out
+            vm = psutil.virtual_memory()
+            out["MemTotal"] = vm.total
+            out["MemAvailable"] = vm.available
+            out["MemFree"] = vm.free
+            out["Buffers"] = getattr(vm, "buffers", 0)
+            out["Cached"] = getattr(vm, "cached", 0)
         except Exception:
             pass
         return out
@@ -1099,7 +1195,7 @@ class HardwareMonitor:
         if holds.get("processes") and self.cached_proc:
             processes = self.cached_proc
         else:
-            processes = self._sample_processes()
+            processes = self._sample_processes(show_all=bool(holds.get("proc_all")))
 
         # 3. CPU
         if holds.get("cpu") and self.cached_cpu:
@@ -1245,7 +1341,10 @@ class HardwareMonitor:
 
         self.prev_time = now
 
-        load = os.getloadavg()
+        try:
+            load = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
+        except OSError:
+            load = (0.0, 0.0, 0.0)
         boot = psutil.boot_time()
         thread_count = self._get_system_threads_count()
 

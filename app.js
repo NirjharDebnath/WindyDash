@@ -874,6 +874,9 @@ document.querySelectorAll(".tab").forEach(b => {
         if (activeTab === "processes" && latest) {
             renderProcessTable(latest.processes || []);
         }
+        if (activeTab === "diagnostics") {
+            animateDiagnosticsEntrance();
+        }
         updatePauseUI();
     };
 });
@@ -898,7 +901,19 @@ function rows(id, obj, suffix = "") {
         : `<div class="empty">No sensors reported.</div>`;
 }
 
-// --- Real-time Process Filtering ---
+// --- Real-time Process Filtering & Sorting ---
+let procSortKey = "cpu_percent";
+let procSortAsc = false;
+
+function formatMemBytes(bytes) {
+    if (!bytes || bytes <= 0) return "0 KB";
+    const gb = bytes / (1024 ** 3);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = bytes / (1024 ** 2);
+    if (mb >= 1) return `${mb.toFixed(1)} MB`;
+    return `${(bytes / 1024).toFixed(0)} KB`;
+}
+
 function renderProcessTable(p) {
     const table = $("processTable");
     if (!table) return;
@@ -914,26 +929,70 @@ function renderProcessTable(p) {
         });
     }
 
+    const sorted = [...filtered].sort((a, b) => {
+        const va = a[procSortKey];
+        const vb = b[procSortKey];
+        let cmp = 0;
+        if (typeof va === "number" || typeof vb === "number") {
+            cmp = (Number(va) || 0) - (Number(vb) || 0);
+        } else {
+            cmp = String(va || "").localeCompare(String(vb || ""));
+        }
+        return procSortAsc ? cmp : -cmp;
+    });
+
     if ($("processCount")) {
-        $("processCount").textContent = procFilterTerm ? `${filtered.length} of ${p.length}` : `Top ${p.length}`;
+        $("processCount").textContent = procFilterTerm
+            ? `${sorted.length} of ${p.length}`
+            : (pauseState.proc_all ? `All (${p.length})` : `Top ${p.length}`);
     }
 
-    if (!filtered.length) {
+    if (!sorted.length) {
         table.innerHTML = `<tr><td colspan="7" style="text-align:center; padding:24px; color:var(--muted);">No processes matching "${esc(procFilterTerm)}"</td></tr>`;
         return;
     }
 
-    table.innerHTML = filtered.map(x => `
+    table.innerHTML = sorted.map(x => `
         <tr>
             <td><strong>${x.pid}</strong></td>
             <td>${esc(x.username || "—")}</td>
             <td><b>${esc(x.name || "—")}</b></td>
             <td><span class="badge" style="color:var(--accent);">${Number(x.cpu_percent || 0).toFixed(1)}%</span></td>
-            <td>${Number(x.memory_percent || 0).toFixed(1)}%</td>
+            <td>${formatMemBytes(x.memory_bytes)}</td>
             <td>${x.num_threads || 0}</td>
             <td><span class="badge">${esc(x.status)}</span></td>
         </tr>`).join("");
 }
+
+if ($("procLimitSelect")) {
+    $("procLimitSelect").onchange = (e) => {
+        pauseState.proc_all = (e.target.value === "all");
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(JSON.stringify({ type: "set_holds", holds: pauseState }));
+            } catch (err) {
+                console.error("Failed to sync proc limit:", err);
+            }
+        }
+    };
+}
+
+document.querySelectorAll("#processes th[data-sort]").forEach(th => {
+    th.onclick = () => {
+        const key = th.dataset.sort;
+        if (procSortKey === key) {
+            procSortAsc = !procSortAsc;
+        } else {
+            procSortKey = key;
+            procSortAsc = (key === "username" || key === "name" || key === "status");
+        }
+        document.querySelectorAll("#processes th[data-sort]").forEach(h => {
+            const base = h.textContent.replace(/ [▲▼]$/, "");
+            h.textContent = h.dataset.sort === procSortKey ? `${base} ${procSortAsc ? "▲" : "▼"}` : base;
+        });
+        if (latest) renderProcessTable(latest.processes || []);
+    };
+});
 
 if ($("procSearch")) {
     $("procSearch").oninput = (e) => {
@@ -1095,7 +1154,7 @@ function updateHardware(d) {
                         <div class="process-rank">${i + 1}</div>
                         <div class="process-info">
                             <div class="process-name">${esc(proc.name || "—")}</div>
-                            <div class="process-meta">PID ${proc.pid} • ${Number(proc.cpu_percent || 0).toFixed(1)}% CPU • ${Number(proc.memory_percent || 0).toFixed(1)}% RAM</div>
+                            <div class="process-meta">PID ${proc.pid} • ${Number(proc.cpu_percent || 0).toFixed(1)}% CPU • ${formatMemBytes(proc.memory_bytes)} RAM</div>
                         </div>
                     </div>
                 `).join("") || "—";
@@ -2161,7 +2220,41 @@ window.deleteTarget = async function(id) {
 };
 
 // --- Diagnostics NDJSON Streaming Engine ---
+function animateDiagnosticsEntrance() {
+    document.querySelectorAll("#diagnostics .diagnostic-card").forEach((card, idx) => {
+        card.animate(
+            [
+                { opacity: 0, transform: "translateY(14px) scale(0.985)" },
+                { opacity: 1, transform: "translateY(0) scale(1)" }
+            ],
+            {
+                duration: 320,
+                delay: idx * 55,
+                easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+                fill: "backwards"
+            }
+        );
+    });
+}
+
+function pulseDiagState(stateEl) {
+    if (!stateEl || !stateEl.animate) return;
+    stateEl.animate(
+        [
+            { transform: "scale(1)" },
+            { transform: "scale(1.12)" },
+            { transform: "scale(1)" }
+        ],
+        { duration: 220, easing: "ease-out" }
+    );
+}
+
 async function consumeStream(url, payload, outputEl, stateEl = null, signal = null) {
+    const card = outputEl ? outputEl.closest(".diagnostic-card") : null;
+    if (card) {
+        card.classList.remove("diag-done", "diag-error");
+        card.classList.add("diag-running");
+    }
     outputEl.textContent = "Initiating probe stream...\n";
     if (stateEl) stateEl.textContent = "Running…";
     try {
@@ -2178,6 +2271,10 @@ async function consumeStream(url, payload, outputEl, stateEl = null, signal = nu
         if (!res.ok) {
             outputEl.textContent += `\nHTTP Error: ${res.status}`;
             if (stateEl) stateEl.textContent = "Failed";
+            if (card) {
+                card.classList.remove("diag-running");
+                card.classList.add("diag-error");
+            }
             return;
         }
 
@@ -2198,13 +2295,36 @@ async function consumeStream(url, payload, outputEl, stateEl = null, signal = nu
                 try {
                     let data = JSON.parse(line);
                     if (data.type === "line") outputEl.textContent += data.text + "\n";
-                    if (data.type === "host") outputEl.textContent += `[UP] Host Discovered: ${data.ip}\n`;
-                    if (data.type === "dns_record") outputEl.textContent += `${data.text}\n`;
-                    if (data.type === "port_result") outputEl.textContent += `[${data.open ? 'OPEN' : 'CLOSED'}] ${data.text}\n`;
-                    if (data.type === "error") outputEl.textContent += `\n[Error] ${data.text}\n`;
+                    if (data.type === "host") {
+                        outputEl.textContent += `[UP] Host Discovered: ${data.ip}\n`;
+                        pulseDiagState(stateEl);
+                    }
+                    if (data.type === "dns_record") {
+                        outputEl.textContent += `${data.text}\n`;
+                        pulseDiagState(stateEl);
+                    }
+                    if (data.type === "port_result") {
+                        outputEl.textContent += `[${data.open ? 'OPEN' : 'CLOSED'}] ${data.text}\n`;
+                        if (data.open) pulseDiagState(stateEl);
+                    }
+                    if (data.type === "error") {
+                        outputEl.textContent += `\n[Error] ${data.text}\n`;
+                        if (card) {
+                            card.classList.remove("diag-running");
+                            card.classList.add("diag-error");
+                        }
+                    }
                     if (data.type === "done") {
                         outputEl.textContent += "\n--- Completed ---\n";
                         if (stateEl) stateEl.textContent = "Completed";
+                        if (card) {
+                            card.classList.remove("diag-running");
+                            card.classList.add("diag-done");
+                            card.animate(
+                                [{ transform: "scale(1)" }, { transform: "scale(1.01)" }, { transform: "scale(1)" }],
+                                { duration: 280, easing: "ease-out" }
+                            );
+                        }
                     }
                     outputEl.scrollTop = outputEl.scrollHeight;
                 } catch (e) {
@@ -2213,13 +2333,28 @@ async function consumeStream(url, payload, outputEl, stateEl = null, signal = nu
             }
         }
     } catch (e) {
+        if (card) card.classList.remove("diag-running");
         if (e.name === "AbortError") {
             outputEl.textContent += "\n--- Stopped ---\n";
             if (stateEl) stateEl.textContent = "Stopped";
         } else {
             outputEl.textContent += `\n[Fatal Error] ${e.message}`;
             if (stateEl) stateEl.textContent = "Error";
+            if (card) {
+                card.classList.add("diag-error");
+                card.animate(
+                    [
+                        { transform: "translateX(0)" },
+                        { transform: "translateX(-5px)" },
+                        { transform: "translateX(5px)" },
+                        { transform: "translateX(0)" }
+                    ],
+                    { duration: 260, easing: "ease-in-out" }
+                );
+            }
         }
+    } finally {
+        if (card) card.classList.remove("diag-running");
     }
 }
 
@@ -2265,13 +2400,37 @@ if ($("btnDns")) {
     };
 }
 
-// 4. TCP Port Checker Button (NEW)
+// 4. TCP Port Scanner & Checker Button
+let portAbortController = null;
+if ($("portScanMode")) {
+    $("portScanMode").onchange = (e) => {
+        if ($("portNum")) {
+            $("portNum").style.display = e.target.value === "custom" ? "" : "none";
+        }
+    };
+}
 if ($("btnPortCheck")) {
     $("btnPortCheck").onclick = () => {
         const host = $("portHost").value;
-        const port = parseInt($("portNum").value);
-        if (!host || !port) return alert("Please provide both target host and valid port.");
-        consumeStream("/api/portcheck", { host, port }, $("portOutput"), $("portState"));
+        const mode = $("portScanMode") ? $("portScanMode").value : "custom";
+        const ports = mode === "custom" ? $("portNum").value.trim() : mode;
+        if (!host) return alert("Please provide a target host or IP.");
+        if (mode === "custom" && !ports) return alert("Please enter a port or range (e.g. 443, 80-443, 22,80,443).");
+        if (portAbortController) portAbortController.abort();
+        portAbortController = new AbortController();
+        $("btnPortCheck").disabled = true;
+        if ($("btnStopPortCheck")) $("btnStopPortCheck").style.display = "";
+        consumeStream("/api/portcheck", { host, ports }, $("portOutput"), $("portState"), portAbortController.signal)
+            .finally(() => {
+                portAbortController = null;
+                $("btnPortCheck").disabled = false;
+                if ($("btnStopPortCheck")) $("btnStopPortCheck").style.display = "none";
+            });
+    };
+}
+if ($("btnStopPortCheck")) {
+    $("btnStopPortCheck").onclick = () => {
+        if (portAbortController) portAbortController.abort();
     };
 }
 
