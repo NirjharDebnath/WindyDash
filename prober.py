@@ -55,7 +55,8 @@ class NetworkMonitor:
         """Async non-blocking ICMP ping probe (in-process via icmplib, subprocess fallback)."""
         if async_ping is not None:
             try:
-                res = await async_ping(host, count=1, timeout=2.0, privileged=False)
+                is_privileged = hasattr(os, "geteuid") and os.geteuid() == 0
+                res = await async_ping(host, count=1, timeout=2.0, privileged=is_privileged)
                 if res.is_alive:
                     return (True, float(res.avg_rtt), "OK")
                 return (False, None, "Unreachable")

@@ -234,6 +234,22 @@ install_service() {
         else
             echo -e "${C_DIM}ℹ /etc/sudoers.d not found (minimal VM without sudo); skipping dmidecode sudoers drop-in.${C_RESET}"
         fi
+
+        # Enable unprivileged ICMP ping for non-root service user
+        if [ -w /proc/sys/net/ipv4/ping_group_range ] || [ "$EUID" -ne 0 ]; then
+            echo -e "${C_CYAN}➤ Enabling unprivileged ICMP sockets (net.ipv4.ping_group_range)...${C_RESET}"
+            if [ "$EUID" -ne 0 ]; then
+                sudo sysctl -w net.ipv4.ping_group_range="0 2147483647" > /dev/null 2>&1 || true
+                if [ -d "/etc/sysctl.d" ]; then
+                    echo 'net.ipv4.ping_group_range = 0 2147483647' | sudo tee /etc/sysctl.d/99-windydash-icmp.conf > /dev/null 2>&1 || true
+                fi
+            else
+                sysctl -w net.ipv4.ping_group_range="0 2147483647" > /dev/null 2>&1 || true
+                if [ -d "/etc/sysctl.d" ]; then
+                    echo 'net.ipv4.ping_group_range = 0 2147483647' > /etc/sysctl.d/99-windydash-icmp.conf 2>/dev/null || true
+                fi
+            fi
+        fi
     fi
 
     echo -e "${C_CYAN}➤ Installing service to ${SYSTEMD_DEST}...${C_RESET}"

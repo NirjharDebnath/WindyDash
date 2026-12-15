@@ -10,7 +10,9 @@ Implements live streaming NDJSON diagnostics:
 """
 import asyncio
 import ipaddress
+import itertools
 import json
+import os
 import platform
 import re
 import shutil
@@ -20,7 +22,7 @@ import ipaddress
 import itertools
 import json
 from typing import AsyncGenerator
-from icmplib import async_multiping
+from icmplib import async_multiping, SocketPermissionError
 import urllib.request
 from typing import AsyncGenerator, Dict, Any, List, Optional, Tuple
 
@@ -181,23 +183,33 @@ async def stream_discovery(subnet: str) -> AsyncGenerator[str, None]:
     total_hosts = max(net.num_addresses - 2, 1) if net.num_addresses > 2 else net.num_addresses
     tcp_tasks: list[asyncio.Task] = []
 
+    is_privileged = hasattr(os, "geteuid") and os.geteuid() == 0
+    icmp_available = True
+
     try:
         while batch := list(itertools.islice(host_iter, batch_size)):
-            # Stage 1: Fast ICMP sweep
-            icmp_results = await async_multiping(
-                batch,
-                count=1,
-                timeout=0.3,
-                concurrent_tasks=256,
-                privileged=False,
-            )
-
+            # Stage 1: Fast ICMP sweep (skip to TCP fallback if unprivileged ICMP is blocked)
             dead_or_filtered = []
-            for host in icmp_results:
-                if host.is_alive:
-                    yield json.dumps({"type": "host", "ip": host.address, "method": "icmp"}) + "\n"
-                else:
-                    dead_or_filtered.append(host.address)
+            if icmp_available:
+                try:
+                    icmp_results = await async_multiping(
+                        batch,
+                        count=1,
+                        timeout=0.3,
+                        concurrent_tasks=256,
+                        privileged=is_privileged,
+                    )
+                    for host in icmp_results:
+                        if host.is_alive:
+                            yield json.dumps({"type": "host", "ip": host.address, "method": "icmp"}) + "\n"
+                        else:
+                            dead_or_filtered.append(host.address)
+                except (PermissionError, SocketPermissionError):
+                    icmp_available = False
+                    dead_or_filtered = batch
+                    yield json.dumps({"type": "line", "text": "ICMP unavailable without ping_group_range; falling back to TCP probe..."}) + "\n"
+            else:
+                dead_or_filtered = batch
 
             # Stage 2: TCP probe fallback only for hosts that didn't reply to ICMP
             if dead_or_filtered:
