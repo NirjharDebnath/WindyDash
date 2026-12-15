@@ -157,6 +157,13 @@ verify_syntax() {
 # --- 3. Generate Optimized Service Unit File ---
 generate_service_unit() {
     SERVICE_USER="${WINDYDASH_USER:-root}"
+    local PORT
+    PORT="$(get_env_val "SYSMON_PORT" "4242")"
+    local CAP_LINES=""
+    if [ "${SERVICE_USER}" != "root" ] && [ "${PORT}" -lt 1024 ] 2>/dev/null; then
+        CAP_LINES=$'\n# Allow non-root user to bind privileged ports (< 1024)\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE'
+    fi
+
     echo -e "${C_CYAN}➤ Configuring ${SERVICE_NAME} (User: ${SERVICE_USER})...${C_RESET}"
     
     cat <<EOF > "${SCRIPT_DIR}/${SERVICE_NAME}"
@@ -172,7 +179,7 @@ User=${SERVICE_USER}
 WorkingDirectory=${SCRIPT_DIR}
 ExecStart="${PYTHON_BIN}" sysmon.py
 Restart=always
-RestartSec=3
+RestartSec=3${CAP_LINES}
 
 # Safe environment loading
 EnvironmentFile=-${SCRIPT_DIR}/.env
@@ -198,17 +205,35 @@ install_service() {
 
     SERVICE_USER="${WINDYDASH_USER:-root}"
     if [ "${SERVICE_USER}" != "root" ]; then
-        echo -e "${C_CYAN}➤ Setting up passwordless dmidecode permissions for user ${SERVICE_USER}...${C_RESET}"
-        SUDOERS_FILE="/etc/sudoers.d/windydash"
-        SUDOERS_LINE="${SERVICE_USER} ALL=(ALL) NOPASSWD: /usr/sbin/dmidecode, /usr/bin/lshw"
-        if [ "$EUID" -ne 0 ]; then
-            echo "${SUDOERS_LINE}" | sudo tee "${SUDOERS_FILE}" > /dev/null
-            sudo chmod 0440 "${SUDOERS_FILE}"
-        else
-            echo "${SUDOERS_LINE}" > "${SUDOERS_FILE}"
-            chmod 0440 "${SUDOERS_FILE}"
+        if ! id "${SERVICE_USER}" >/dev/null 2>&1; then
+            echo -e "${C_AMBER}⚠ User '${SERVICE_USER}' does not exist; creating system user '${SERVICE_USER}'...${C_RESET}"
+            if [ "$EUID" -ne 0 ]; then
+                sudo useradd -r -s /usr/sbin/nologin "${SERVICE_USER}"
+            else
+                useradd -r -s /usr/sbin/nologin "${SERVICE_USER}"
+            fi
         fi
-        echo -e "${C_GREEN}✔ Sudoers permission drop-in configured at ${SUDOERS_FILE}${C_RESET}"
+
+        if [[ "${SCRIPT_DIR}" == /root/* ]]; then
+            echo -e "${C_AMBER}⚠ Warning: ${SCRIPT_DIR} is inside /root/, which is usually mode 0700 (inaccessible to '${SERVICE_USER}').${C_RESET}"
+            echo -e "${C_DIM}  Consider moving WindyDash to /opt/WindyDash if systemd fails with CHDIR/Permission denied.${C_RESET}"
+        fi
+
+        if [ -d "/etc/sudoers.d" ]; then
+            echo -e "${C_CYAN}➤ Setting up passwordless dmidecode permissions for user ${SERVICE_USER}...${C_RESET}"
+            SUDOERS_FILE="/etc/sudoers.d/windydash"
+            SUDOERS_LINE="${SERVICE_USER} ALL=(ALL) NOPASSWD: /usr/sbin/dmidecode, /usr/bin/lshw"
+            if [ "$EUID" -ne 0 ]; then
+                echo "${SUDOERS_LINE}" | sudo tee "${SUDOERS_FILE}" > /dev/null
+                sudo chmod 0440 "${SUDOERS_FILE}"
+            else
+                echo "${SUDOERS_LINE}" > "${SUDOERS_FILE}"
+                chmod 0440 "${SUDOERS_FILE}"
+            fi
+            echo -e "${C_GREEN}✔ Sudoers permission drop-in configured at ${SUDOERS_FILE}${C_RESET}"
+        else
+            echo -e "${C_DIM}ℹ /etc/sudoers.d not found (minimal VM without sudo); skipping dmidecode sudoers drop-in.${C_RESET}"
+        fi
     fi
 
     echo -e "${C_CYAN}➤ Installing service to ${SYSTEMD_DEST}...${C_RESET}"
